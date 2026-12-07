@@ -315,6 +315,22 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         m_ctl.Bounds(Rect{ 0, 0, b.Width, b.Height });
     }
 
+    // Back to Game Vault: the page's browser closes first, so it writes its cookies down (sign-ins stay for the next
+    // visit), then the app ends
+    void QuitTo(const wchar_t* link)
+    {
+        Windows::System::Launcher::LaunchUriAsync(Uri(link));
+        try {
+            if (m_ctl) m_ctl.Close();
+        } catch (...) {
+        }
+        m_web = nullptr;
+        m_ctl = nullptr;
+        m_env = nullptr;
+        Sleep(900);
+        CoreApplication::Exit();
+    }
+
     fire_and_forget StartWebView()
     {
         auto lifetime = get_strong();
@@ -345,6 +361,13 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             settings.IsZoomControlEnabled(false);
             settings.AreBrowserAcceleratorKeysEnabled(false);
             settings.AreDefaultScriptDialogsEnabled(false);   // the Xbox shows no browser dialogs: they would hang pages
+            // 12-07 (Vijordao: "remembers my saved accounts on YouTube, Netflix"): sign-ins are kept (cookies in the
+            // app's own WebView2 folder; QuitTo lets the browser write them down) and typed passwords are offered again
+            try {   // (an older WebView2 runtime lacks these: then sign-ins are still kept, only no password offer)
+                settings.IsPasswordAutosaveEnabled(true);
+                settings.IsGeneralAutofillEnabled(true);
+            } catch (...) {
+            }
             m_web.ScriptDialogOpening([](auto&&, CoreWebView2ScriptDialogOpeningEventArgs const& a) {
                 Log(L"dialog answered yes: " + std::wstring(a.Message()).substr(0, 200));
                 a.Accept();
@@ -680,8 +703,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             if (!m_quitting && GetTickCount64() - m_comboSince > 1500) {
                 m_quitting = true;
                 Log(L"View + Menu: back to Game Vault");
-                Windows::System::Launcher::LaunchUriAsync(Uri(L"gamevault:?from=web"));
-                CoreApplication::Exit();
+                QuitTo(L"gamevault:?from=web");
             }
             return;
         }
@@ -734,8 +756,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 } else if (m_browse && (pressed & 8) && !m_quitting) {
                     m_quitting = true;
                     Log(L"B on the first page: back to Game Vault's WEB menu");
-                    Windows::System::Launcher::LaunchUriAsync(Uri(L"gamevault:?from=webmenu"));
-                    CoreApplication::Exit();
+                    QuitTo(L"gamevault:?from=webmenu");
                     return;
                 }
             }
