@@ -4,7 +4,7 @@
 // Game Vault · Web: a web browser for the Xbox in the console's WebView2, played with the controller. It opens
 // gamevault-web:?url=<http or https address>; started on its own it opens Game Vault's WEB menu. The controller is read here and sent as real key and mouse
 // events (DevTools Input); pages also see it as a standard gamepad (kInject). View switches pointer and game controls.
-// View + Menu held goes back to Game Vault.
+// View + Menu held (or Menu + LB + RB, 2 s) goes back to Game Vault.
 
 #include <windows.h>
 #include <winrt/Windows.ApplicationModel.h>
@@ -708,6 +708,21 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             return;
         }
         m_comboSince = 0;
+        // Game Vault 12-07 (bizzle6791 10-28: one combo back to Game Vault in every emulator): Menu + LB + RB, 2 s
+        {
+            static ULONGLONG quickSince = 0;
+            const uint32_t quick = (uint32_t)(GamepadButtons::Menu | GamepadButtons::LeftShoulder | GamepadButtons::RightShoulder);
+            if ((b & quick) == quick) {
+                if (!quickSince) quickSince = GetTickCount64();
+                if (!m_quitting && GetTickCount64() - quickSince > 2000) {
+                    m_quitting = true;
+                    Log(L"Menu + LB + RB: back to Game Vault");
+                    QuitTo(L"gamevault:?from=web");
+                }
+                return;
+            }
+            quickSince = 0;
+        }
         if (!m_web) return;
         // View alone, on letting go: pointer <-> game controls
         bool view = (b & 2) != 0;
