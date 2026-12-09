@@ -2,8 +2,9 @@
 <!-- Copyright (c) 2026 Skitzelles - part of Game Vault. PolyForm Noncommercial License 1.0.0. -->
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
-         IgnorableNamespaces="uap">
-  <Identity Name="GamerDad.WebForGameVault" Publisher="CN=GamerDad" Version="0.1.0.24" ProcessorArchitecture="x64" />
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap rescap">
+  <Identity Name="GamerDad.WebForGameVault" Publisher="CN=GamerDad" Version="0.1.0.25" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>Game Vault · Web</DisplayName>
     <PublisherDisplayName>Skitzelles</PublisherDisplayName>
@@ -34,6 +35,7 @@
   </Applications>
   <Capabilities>
     <Capability Name="internetClient" />
+    <rescap:Capability Name="codeGeneration" />
   </Capabilities>
   <Extensions>
     <!-- WebView2's WinRT API (Microsoft.Web.WebView2 NuGet, BSD licence) -->
@@ -45,6 +47,12 @@
         <ActivatableClass ActivatableClassId="Microsoft.Web.WebView2.Core.CoreWebView2ControllerWindowReference" ThreadingModel="both" />
         <ActivatableClass ActivatableClassId="Microsoft.Web.WebView2.Core.CoreWebView2CustomSchemeRegistration" ThreadingModel="both" />
       </InProcessServer>
+    </Extension>
+    <!-- the folder all of this publisher's apps share -->
+    <Extension Category="windows.publisherCacheFolders">
+      <PublisherCacheFolders>
+        <Folder Name="games" />
+      </PublisherCacheFolders>
     </Extension>
   </Extensions>
 </Package>

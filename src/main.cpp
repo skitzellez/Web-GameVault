@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <delayimp.h>
+#include <thread>
 #include <string>
 
 using namespace winrt;
@@ -141,6 +142,37 @@ const wchar_t kInject[] = LR"JS((function () {
 
 std::wstring g_logPath;
 
+// A launcher in the package may start this app from this module (WebTopMain, beside wWinMain) and pass this table.
+struct WebBaseApi {
+    uint32_t size, version;
+    void (*log)(const wchar_t* line);
+    const char* (*av_version_info)();
+    const wchar_t* local_folder;
+    uint8_t* top_base;
+    uint64_t top_size;
+    const wchar_t* top_version;
+    const wchar_t* top_from;
+    void (*mark_good)();
+    void (*set_crash_filter)(long (*filter)(void* exception_pointers));
+};
+const WebBaseApi* g_base = nullptr;
+
+// how the last run ended (LocalState\run_state.txt): running, closed, suspended or crashed
+void RunState(const char* state)
+{
+    try {
+        std::wstring path = std::wstring(ApplicationData::Current().LocalFolder().Path()) + L"\\run_state.txt";
+        HANDLE f = CreateFile2(path.c_str(), GENERIC_WRITE, 0, CREATE_ALWAYS, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(f, state, (DWORD)strlen(state), &w, nullptr);
+            FlushFileBuffers(f);
+            CloseHandle(f);
+        }
+    } catch (...) {
+    }
+}
+
 void Log(const std::wstring& line)
 {
     static bool fresh = true;
@@ -251,7 +283,12 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     std::wstring m_lastPad;
 
     IFrameworkView CreateView() { return *this; }
-    void Initialize(CoreApplicationView const& view) { view.Activated({ this, &App::OnActivated }); }
+    void Initialize(CoreApplicationView const& view)
+    {
+        view.Activated({ this, &App::OnActivated });
+        CoreApplication::Suspending([](auto&&, auto&&) { RunState("suspended"); });
+        CoreApplication::Resuming([](auto&&, auto&&) { RunState("running"); });
+    }
     void Load(hstring const&) {}
     void Uninitialize() {}
 
@@ -296,6 +333,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         if (m_url.empty()) {   // no site asked for: Game Vault's WEB menu is where sites are picked
             Log(L"started without a site: opening Game Vault's WEB menu");
             Windows::System::Launcher::LaunchUriAsync(Uri(L"gamevault:?from=webmenu"));
+            RunState("closed");
             CoreApplication::Exit();
             return;
         }
@@ -328,6 +366,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         m_ctl = nullptr;
         m_env = nullptr;
         Sleep(900);
+        RunState("closed");
         CoreApplication::Exit();
     }
 
@@ -823,6 +862,7 @@ LONG WINAPI LastChance(EXCEPTION_POINTERS* e)
     wchar_t msg[128];
     swprintf(msg, 128, L"CRASH %08X at %p", (unsigned)e->ExceptionRecord->ExceptionCode, e->ExceptionRecord->ExceptionAddress);
     Log(msg);
+    RunState("crashed");
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -831,11 +871,24 @@ int __stdcall wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     SetUnhandledExceptionFilter(LastChance);
     AddVectoredExceptionHandler(1, DelayLoadStandIn);
     init_apartment();   // CoreApplication::Run makes the window's thread itself: this one stays multithreaded
+    if (g_base && g_base->version >= 2 && g_base->set_crash_filter)   // Windows skips a filter in this module then
+        g_base->set_crash_filter([](void* p) -> long { return LastChance(static_cast<EXCEPTION_POINTERS*>(p)); });
+    RunState("running");
+    if (g_base && g_base->version >= 2 && g_base->mark_good)
+        std::thread([] { Sleep(45000); g_base->mark_good(); }).detach();
     Log(L"Game Vault · Web starting");
+    if (g_base && g_base->version >= 2 && g_base->top_version)
+        Log(L"version " + std::wstring(g_base->top_version) + L" (" + g_base->top_from + L")");
     try {
         CoreApplication::Run(make<App>());
     } catch (hresult_error const& e) {
         Log(L"could not start: " + std::wstring(e.message()));
     }
     return 0;
+}
+
+extern "C" __declspec(dllexport) int WebTopMain(const WebBaseApi* api)
+{
+    g_base = api;
+    return wWinMain(nullptr, nullptr, nullptr, 0);
 }
