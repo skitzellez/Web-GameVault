@@ -92,6 +92,12 @@ const wchar_t kInject[] = LR"JS((function () {
   if (!isTop || !host) return;
   window.addEventListener("error", e => host.postMessage("error: " + e.message));
   window.addEventListener("unhandledrejection", e => host.postMessage("rejected: " + e.reason));
+  // which typing box the player is in (its kind only, never what is typed), to read freezes around the keyboard
+  document.addEventListener("focusin", e => {
+    const t = e.target;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable))
+      host.postMessage("typing box: " + t.tagName.toLowerCase() + " " + (t.type || "") + " " + (t.autocomplete || ""));
+  }, true);
   let cursor = null, toast = null, shownAt = 0, toastTimer = 0, looks = 0, frames = 0, said = 0;
   // what the page reports goes to the log (a few), and every 10 s whether it is still drawing
   const error = console.error.bind(console);
@@ -277,6 +283,9 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     bool m_gameMode = false, m_duke = false, m_pageLocked = false;
     bool m_viewWas = false, m_viewUsed = false, m_click = false, m_firstKey = true;
     ULONGLONG m_comboSince = 0, m_scrollAt = 0;
+    // frozen pages (12-13, Google sign-in on the Series S froze and the pointer, drawn by the page, froze with it)
+    ULONGLONG m_aliveAt = 0, m_reloadAt = 0;
+    bool m_active = true, m_visible = true, m_recovered = false;
     uint32_t m_down = 0, m_btnWas = 0;
     std::pair<const Key*, size_t> m_keys = Table(kBrowse);
     float m_cx = -1, m_cy = -1;
@@ -302,12 +311,23 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         window.Activated([this](auto&&, WindowActivatedEventArgs const& a) {
             bool on = a.WindowActivationState() != CoreWindowActivationState::Deactivated;
             Log(on ? L"window active" : L"window NOT active");
+            m_active = on;
+            m_aliveAt = GetTickCount64();
             if (on && m_ctl) m_ctl.MoveFocus(CoreWebView2MoveFocusReason::Programmatic);
         });
         window.VisibilityChanged([this](auto&&, VisibilityChangedEventArgs const& a) {
             Log(a.Visible() ? L"window visible" : L"window hidden");
+            m_visible = a.Visible();
+            m_aliveAt = GetTickCount64();
             if (m_ctl) m_ctl.IsVisible(a.Visible());
         });
+        // the console's on-screen keyboard coming and going goes to the log (freezes while typing, 12-13)
+        try {
+            auto pane = Windows::UI::ViewManagement::InputPane::GetForCurrentView();
+            pane.Showing([](auto&&, auto&&) { Log(L"on-screen keyboard shown"); });
+            pane.Hiding([](auto&&, auto&&) { Log(L"on-screen keyboard hidden"); });
+        } catch (...) {
+        }
         // B is ours, not the system's "back"
         SystemNavigationManager::GetForCurrentView().BackRequested(
             [](auto&&, BackRequestedEventArgs const& a) { a.Handled(true); });
@@ -430,6 +450,12 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 Log(std::wstring(L"page loaded: ") + (a.IsSuccess() ? L"ok " : L"failed ") +
                     std::to_wstring((int)a.WebErrorStatus()) + L" " + std::wstring(m_web.Source()));
                 m_ctl.MoveFocus(CoreWebView2MoveFocusReason::Programmatic);
+                m_aliveAt = GetTickCount64();
+                if (m_recovered && a.IsSuccess()) {
+                    m_recovered = false;
+                    Toast(L"The page stopped responding, so it was loaded again");
+                    return;
+                }
                 AnnounceMode();
             });
             m_web.NewWindowRequested([this](auto&&, CoreWebView2NewWindowRequestedEventArgs const& a) {
@@ -441,8 +467,9 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 Log(std::wstring(ok ? L"new window here: " : L"pop-up refused: ") + u.substr(0, 300));
                 if (ok) m_web.Navigate(u);
             });
-            m_web.ProcessFailed([](auto&&, CoreWebView2ProcessFailedEventArgs const& a) {
+            m_web.ProcessFailed([this](auto&&, CoreWebView2ProcessFailedEventArgs const& a) {
                 Log(L"browser process failed: " + std::to_wstring((int)a.ProcessFailedKind()));
+                OnProcessFailed(a.ProcessFailedKind());
             });
             m_web.WebMessageReceived([this](auto&&, CoreWebView2WebMessageReceivedEventArgs const& a) {
                 try {
@@ -451,6 +478,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                         m_pageLocked = text == L"gv-lock-on";
                         return;
                     }
+                    if (text.rfind(L"alive", 0) == 0) m_aliveAt = GetTickCount64();
                     Log(L"page: " + text.substr(0, 300));
                 } catch (...) {
                 }
@@ -532,6 +560,71 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         try {
             m_web.PostWebMessageAsJson(json);
         } catch (...) {
+        }
+    }
+
+    // A page that stops answering takes the pointer with it (the page draws it): load it again. Once with Reload; if
+    // it is still stuck, its page process is ended, and the "page process ended" report loads it again.
+    void OnProcessFailed(CoreWebView2ProcessFailedKind kind)
+    {
+        if (!m_web || m_quitting) return;
+        try {
+            if (kind == CoreWebView2ProcessFailedKind::RenderProcessUnresponsive) {
+                ULONGLONG now = GetTickCount64();
+                if (m_reloadAt && now - m_reloadAt < 60000) {
+                    Log(L"page still not responding after loading it again: ending its page process");
+                    EndPageProcesses();
+                } else {
+                    Log(L"page not responding: loading it again");
+                    m_reloadAt = now;
+                    m_recovered = true;
+                    m_web.Reload();
+                }
+            } else if (kind == CoreWebView2ProcessFailedKind::RenderProcessExited) {
+                Log(L"page process ended: loading the page again");
+                m_reloadAt = GetTickCount64();
+                m_recovered = true;
+                m_web.Reload();
+            } else if (kind == CoreWebView2ProcessFailedKind::BrowserProcessExited) {
+                Log(L"the browser itself closed: back to Game Vault's WEB menu");
+                m_quitting = true;
+                QuitTo(L"gamevault:?from=webmenu");
+            }
+        } catch (hresult_error const& e) {
+            Log(L"could not recover the page: " + std::wstring(e.message()));
+        }
+    }
+
+    void EndPageProcesses()
+    {
+        int ended = 0;
+        try {
+            for (auto const& p : m_env.GetProcessInfos()) {
+                if (p.Kind() != CoreWebView2ProcessKind::Renderer) continue;
+                HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)p.ProcessId());
+                if (!h) { Log(L"page process " + std::to_wstring(p.ProcessId()) + L" could not be opened: " + std::to_wstring(GetLastError())); continue; }
+                if (TerminateProcess(h, 1)) ended++;
+                CloseHandle(h);
+            }
+        } catch (hresult_error const& e) {
+            Log(L"page processes not listed: " + std::wstring(e.message()));
+        }
+        Log(L"page processes ended: " + std::to_wstring(ended));
+        if (!ended) {   // nothing could be ended: a fresh start of the same page from Game Vault
+            m_recovered = true;
+            m_web.Navigate(std::wstring(m_web.Source()));
+        }
+    }
+
+    // Every 10 s the page says it is alive. Silent for 35 s while on screen (and the browser has not said so itself):
+    // handled as "not responding". Off screen or behind the console's keyboard, pages may pause: not counted.
+    void SilentCheck()
+    {
+        if (!m_web || !m_aliveAt || !m_active || !m_visible) return;
+        if (GetTickCount64() - m_aliveAt > 35000) {
+            Log(L"page silent for 35 s while on screen");
+            m_aliveAt = GetTickCount64();   // the next check is 35 s after this one
+            OnProcessFailed(CoreWebView2ProcessFailedKind::RenderProcessUnresponsive);
         }
     }
 
@@ -829,6 +922,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             d.ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
             Pad();
             PressHook();
+            SilentCheck();
             Sleep(16);
         }
     }
