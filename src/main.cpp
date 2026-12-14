@@ -421,10 +421,13 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             settings.AreBrowserAcceleratorKeysEnabled(false);
             settings.AreDefaultScriptDialogsEnabled(false);   // the Xbox shows no browser dialogs: they would hang pages
             // 12-07 (Vijordao: "remembers my saved accounts on YouTube, Netflix"): sign-ins are kept (cookies in the
-            // app's own WebView2 folder; QuitTo lets the browser write them down) and typed passwords are offered again
-            try {   // (an older WebView2 runtime lacks these: then sign-ins are still kept, only no password offer)
-                settings.IsPasswordAutosaveEnabled(true);
-                settings.IsGeneralAutofillEnabled(true);
+            // app's own WebView2 folder; QuitTo lets the browser write them down).
+            // 12-13: NO saved-info / save-password boxes. The browser draws them outside the page, where the pointer
+            // and the controller cannot reach them: on Google's sign-in the "Saved info" box took the typing box's
+            // place, closed the console's keyboard at once and could not be picked or closed (only B, back a page).
+            try {
+                settings.IsPasswordAutosaveEnabled(false);
+                settings.IsGeneralAutofillEnabled(false);
             } catch (...) {
             }
             m_web.ScriptDialogOpening([](auto&&, CoreWebView2ScriptDialogOpeningEventArgs const& a) {
