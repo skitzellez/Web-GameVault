@@ -899,6 +899,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             shape.StrokeLineJoin(Windows::UI::Composition::CompositionStrokeLineJoin::Round);
             auto v = m_comp.CreateShapeVisual();
             v.Size({ 28, 38 });
+            v.Scale({ 1.35f, 1.35f, 1 });   // seen from the couch
             v.Shapes().Append(shape);
             v.IsVisible(false);
             all.Children().InsertAtTop(v);
@@ -918,7 +919,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             Post(msg);
             return;
         }
-        m_pointer.Offset({ m_cx - 2, m_cy - 2, 0 });
+        m_pointer.Offset({ m_cx - 2.7f, m_cy - 2.7f, 0 });
         if (!m_pointerShown) m_pointer.IsVisible(true);
         m_pointerShown = GetTickCount64();
     }
@@ -937,6 +938,12 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     void PointerTick()
     {
         const ULONGLONG now = GetTickCount64();
+        if (now < m_circleUntil) {
+            LARGE_INTEGER second;
+            QueryPerformanceFrequency(&second);
+            m_movedAt -= second.QuadPart / 60;   // (Pad has just been here)
+            MovePointer(cos(now / 400.0), sin(now / 400.0));
+        }
         if (m_pointer && m_pointerShown && now - m_pointerShown > 6000) HidePointer();
         if (!m_web) return;
         // (no answer in 2 s: the page went away with it)
@@ -980,7 +987,12 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             if (move) {
                 m_moveBusy = true;
                 const ULONGLONG at = m_moveSent = GetTickCount64();
-                call.Completed([this, at](auto&&, auto&&) { if (at == m_moveSent) m_moveBusy = false; });
+                call.Completed([this, at](auto&&, auto&&) {
+                    if (at != m_moveSent) return;
+                    m_moveBusy = false;
+                    const ULONGLONG took = GetTickCount64() - at;
+                    if (took > 250 && m_slowPages++ < 20) Log(L"pointer: the page took " + std::to_wstring(took) + L" ms for a move");
+                });
             } else if (wheel) {
                 m_wheelBusy = true;
                 const ULONGLONG at = m_wheelSent = GetTickCount64();
@@ -1115,7 +1127,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
 
     // Test hook: LocalState\web_press.txt (put there through the Device Portal) holding "X" presses X once, so the
     // full-screen button can be checked without a controller. The file is removed after it is read.
-    ULONGLONG m_pressCheck = 0;
+    ULONGLONG m_pressCheck = 0, m_circleUntil = 0;
+    int m_slowPages = 0;
     void PressHook()
     {
         ULONGLONG now = GetTickCount64();
@@ -1129,6 +1142,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         fclose(f);
         _wremove(p.c_str());
         if (c == 'X' || c == 'x') FullScreen();
+        if (c == 'M') m_circleUntil = now + 6000;   // the pointer goes round for 6 s
     }
 
     void Pad()
