@@ -41,6 +41,7 @@
 ## ✨ Features
 
 - Free TV channels, retro TV and other websites from Game Vault's **WEB** menu, in the console's own web engine.
+- Discord, Telegram and WhatsApp from Game Vault's **SOCIAL** tab.
 - Made for the controller: a pointer on the left stick, no keyboard or mouse needed.
 - Blocks pop-up ads and pages trying to download files or ask for permissions.
 - Press **B** on a site's first page, or hold **View + Menu**, to go back to Game Vault.
@@ -52,7 +53,7 @@
 | Left stick | Move the pointer |
 | A | Click |
 | Right stick | Scroll |
-| B / LB | Back (on the first page: back to the WEB menu) |
+| B / LB | Back (on the first page: back to Game Vault) |
 | RB | Forward |
 | Y | Reload |
 | View | Switch between pointer and game controls (for web games) |
