@@ -7,12 +7,15 @@
 // View + Menu held (or Menu + LB + RB, 2 s) goes back to Game Vault.
 
 #include <windows.h>
+#include <d2d1_1.h>
+#include <windows.graphics.interop.h>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.ApplicationModel.Activation.h>
 #include <winrt/Windows.ApplicationModel.Core.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Gaming.Input.h>
+#include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Core.h>
@@ -348,6 +351,21 @@ const Key kDuke[] = {
     {1u << 16, L"'", L"Quote", 222, L"'"},
 };
 
+// the pointer's outline for the composition shapes
+struct ArrowPath : implements<ArrowPath, Windows::Graphics::IGeometrySource2D, ABI::Windows::Graphics::IGeometrySource2DInterop> {
+    com_ptr<ID2D1Geometry> m_geometry;
+    HRESULT __stdcall GetGeometry(ID2D1Geometry** value) noexcept override
+    {
+        m_geometry.copy_to(value);
+        return S_OK;
+    }
+    HRESULT __stdcall TryGetGeometryUsingFactory(ID2D1Factory*, ID2D1Geometry** value) noexcept override
+    {
+        *value = nullptr;
+        return E_NOTIMPL;
+    }
+};
+
 template <size_t N> constexpr std::pair<const Key*, size_t> Table(const Key (&t)[N]) { return { t, N }; }
 
 struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
@@ -358,6 +376,16 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     Windows::UI::Composition::Compositor m_comp{ nullptr };
     Windows::UI::Composition::CompositionTarget m_target{ nullptr };
     Windows::UI::Composition::ContainerVisual m_root{ nullptr };
+    // The pointer is a visual of our own above the page (12-27, Jack: it lagged in Discord and Telegram). Drawn by the
+    // page, it stood still whenever the page was busy; the page draws it only if this one could not be made.
+    Windows::UI::Composition::ShapeVisual m_pointer{ nullptr };
+    ULONGLONG m_pointerShown = 0;
+    LONGLONG m_movedAt = 0;
+    // moves and wheel turns go one at a time, the newest place next: a busy page got a long row of old ones
+    bool m_moveWaits = false, m_wheelWaits = false;
+    int m_wheelSum = 0;
+    ULONGLONG m_moveSent = 0, m_wheelSent = 0;
+    bool m_moveBusy = false, m_wheelBusy = false;
     CoreWebView2 m_web{ nullptr };
     std::wstring m_url;   // empty: started from the Home screen, not from Game Vault
     bool m_browse = false;   // opened from Game Vault's WEB menu (&browse=1): links the player presses may go to any site
@@ -496,9 +524,13 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             auto ref = CoreWebView2ControllerWindowReference::CreateFromCoreWindow(m_window);
             m_comp = Windows::UI::Composition::Compositor();
             m_target = m_comp.CreateTargetForCurrentView();
+            auto all = m_comp.CreateContainerVisual();
+            all.RelativeSizeAdjustment({ 1.0f, 1.0f });
             m_root = m_comp.CreateContainerVisual();
             m_root.RelativeSizeAdjustment({ 1.0f, 1.0f });
-            m_target.Root(m_root);
+            all.Children().InsertAtTop(m_root);
+            m_target.Root(all);
+            MakePointer(all);
             auto cc = co_await m_env.CreateCoreWebView2CompositionControllerAsync(ref);
             cc.RootVisualTarget(m_root);
             m_ctl = cc;
@@ -842,8 +874,98 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         }
     }
 
+    // a white arrow with a dark edge, its tip at 0,0
+    void MakePointer(Windows::UI::Composition::ContainerVisual const& all)
+    {
+        try {
+            com_ptr<ID2D1Factory> factory;
+            check_hresult(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.put()));
+            com_ptr<ID2D1PathGeometry> path;
+            check_hresult(factory->CreatePathGeometry(path.put()));
+            com_ptr<ID2D1GeometrySink> sink;
+            check_hresult(path->Open(sink.put()));
+            const D2D1_POINT_2F rest[] = { { 2, 30 }, { 9, 23.5f }, { 13.5f, 34 }, { 18.5f, 32 }, { 14, 21.5f }, { 23, 21.5f } };
+            sink->BeginFigure({ 2, 2 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLines(rest, 6);
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            check_hresult(sink->Close());
+            auto arrow = make_self<ArrowPath>();
+            arrow->m_geometry = path;
+            auto shape = m_comp.CreateSpriteShape(
+                m_comp.CreatePathGeometry(Windows::UI::Composition::CompositionPath(*arrow)));
+            shape.FillBrush(m_comp.CreateColorBrush({ 255, 255, 255, 255 }));
+            shape.StrokeBrush(m_comp.CreateColorBrush({ 255, 20, 22, 28 }));
+            shape.StrokeThickness(2.0f);
+            shape.StrokeLineJoin(Windows::UI::Composition::CompositionStrokeLineJoin::Round);
+            auto v = m_comp.CreateShapeVisual();
+            v.Size({ 28, 38 });
+            v.Shapes().Append(shape);
+            v.IsVisible(false);
+            all.Children().InsertAtTop(v);
+            m_pointer = v;
+            Log(L"pointer: drawn above the page");
+        } catch (hresult_error const& e) {
+            m_pointer = nullptr;
+            Log(L"pointer: drawn by the page (" + std::wstring(e.message()) + L")");
+        }
+    }
+
+    void ShowPointer()
+    {
+        if (!m_pointer) {
+            wchar_t msg[64];
+            swprintf(msg, 64, L"{\"cx\":%.0f,\"cy\":%.0f}", m_cx, m_cy);
+            Post(msg);
+            return;
+        }
+        m_pointer.Offset({ m_cx - 2, m_cy - 2, 0 });
+        if (!m_pointerShown) m_pointer.IsVisible(true);
+        m_pointerShown = GetTickCount64();
+    }
+
+    void HidePointer()
+    {
+        if (!m_pointer) {
+            Post(L"{\"hide\":1}");
+        } else if (m_pointerShown) {
+            m_pointer.IsVisible(false);
+            m_pointerShown = 0;
+        }
+    }
+
+    // every turn: what waited behind a busy page, and the pointer gone after 6 s without a move
+    void PointerTick()
+    {
+        const ULONGLONG now = GetTickCount64();
+        if (m_pointer && m_pointerShown && now - m_pointerShown > 6000) HidePointer();
+        if (!m_web) return;
+        // (no answer in 2 s: the page went away with it)
+        if (m_moveBusy && now - m_moveSent > 2000) m_moveBusy = false;
+        if (m_wheelBusy && now - m_wheelSent > 2000) m_wheelBusy = false;
+        if (m_moveWaits && !m_moveBusy) {
+            m_moveWaits = false;
+            SendMouse(L"mouseMoved");
+        }
+        if (m_wheelWaits && !m_wheelBusy) {
+            const int sum = (std::min)(900, (std::max)(-900, m_wheelSum));
+            m_wheelWaits = false;
+            m_wheelSum = 0;
+            if (sum) SendMouse(L"mouseWheel", sum);
+        }
+    }
+
     void SendMouse(const wchar_t* type, int wheel = 0)
     {
+        const bool move = !wheel && wcscmp(type, L"mouseMoved") == 0;
+        if (move && m_moveBusy) {
+            m_moveWaits = true;
+            return;
+        }
+        if (wheel && m_wheelBusy) {
+            m_wheelWaits = true;
+            m_wheelSum += wheel;
+            return;
+        }
         bool button = wcscmp(type, L"mousePressed") == 0 || wcscmp(type, L"mouseReleased") == 0;
         wchar_t j[256];
         if (wheel) {
@@ -854,7 +976,16 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         }
         if (TestFlag("nocdp")) return;
         try {
-            m_web.CallDevToolsProtocolMethodAsync(L"Input.dispatchMouseEvent", j);
+            auto call = m_web.CallDevToolsProtocolMethodAsync(L"Input.dispatchMouseEvent", j);
+            if (move) {
+                m_moveBusy = true;
+                const ULONGLONG at = m_moveSent = GetTickCount64();
+                call.Completed([this, at](auto&&, auto&&) { if (at == m_moveSent) m_moveBusy = false; });
+            } else if (wheel) {
+                m_wheelBusy = true;
+                const ULONGLONG at = m_wheelSent = GetTickCount64();
+                call.Completed([this, at](auto&&, auto&&) { if (at == m_wheelSent) m_wheelBusy = false; });
+            }
         } catch (...) {
         }
     }
@@ -908,17 +1039,21 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     {
         const double dead = 0.15;
         double mx = fabs(sx) > dead ? sx : 0, my = fabs(sy) > dead ? sy : 0;
+        // the same speed when this loop is held up
+        LARGE_INTEGER now, second;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&second);
+        const double turns = (std::min)(4.0, (now.QuadPart - m_movedAt) * 60.0 / second.QuadPart);
+        m_movedAt = now.QuadPart;
         if (!mx && !my) return;
         Rect w = m_window.Bounds();
         if (m_cx < 0) m_cx = w.Width / 2, m_cy = w.Height / 2;
         double big = (std::max)(fabs(mx), fabs(my)), len = sqrt(mx * mx + my * my);
-        float speed = (float)(2.0 + 18.0 * big * big);   // slow enough near the centre to hit small links
+        float speed = (float)((2.0 + 18.0 * big * big) * turns);   // slow enough near the centre to hit small links
         m_cx = (std::min)(w.Width - 1, (std::max)(0.f, m_cx + (float)(mx / len) * speed));
         m_cy = (std::min)(w.Height - 1, (std::max)(0.f, m_cy - (float)(my / len) * speed));
+        ShowPointer();
         SendMouse(L"mouseMoved");
-        wchar_t msg[64];
-        swprintf(msg, 64, L"{\"cx\":%.0f,\"cy\":%.0f}", m_cx, m_cy);
-        Post(msg);
     }
 
     void SetClick(bool click)
@@ -972,8 +1107,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // the script holds no double quote or backslash, so it goes into the JSON as it is
         std::wstring j = L"{\"expression\":\"" + std::wstring(kScript) + L"\",\"userGesture\":true,\"returnByValue\":true}";
         m_web.CallDevToolsProtocolMethodAsync(L"Runtime.evaluate", j).Completed(
-            [](auto const& op, AsyncStatus s) {
-                std::wstring r = s == AsyncStatus::Completed ? std::wstring(op.GetResults()) : L"(no answer)";
+            [](auto const& op, winrt::Windows::Foundation::AsyncStatus s) {
+                std::wstring r = s == winrt::Windows::Foundation::AsyncStatus::Completed ? std::wstring(op.GetResults()) : L"(no answer)";
                 Log(L"X: full screen: " + r.substr(0, 200));
             });
     }
@@ -1047,7 +1182,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             ReleaseAll();
             m_gameMode = !m_gameMode;
             m_keys = !m_gameMode ? Table(kBrowse) : m_duke ? Table(kDuke) : Table(kGame);
-            if (m_gameMode) Post(L"{\"hide\":1}");
+            if (m_gameMode) HidePointer();
             AnnounceMode();
             m_viewWas = false;
             m_btnWas = b;
@@ -1106,6 +1241,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         while (!m_quitting) {
             d.ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
             Pad();
+            PointerTick();
             PressHook();
             SilentCheck();
             QueueCheck();
