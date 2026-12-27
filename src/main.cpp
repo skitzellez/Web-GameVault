@@ -19,6 +19,8 @@
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 #include <winrt/Microsoft.Web.WebView2.Core.h>
+#include <deque>
+#include <vector>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -89,6 +91,86 @@ const wchar_t kInject[] = LR"JS((function () {
     return pad.connected ? [pad, null, null, null] : [null, null, null, null];
   } });
   window.addEventListener("message", e => { if (e.data && e.data.gvPad) apply(e.data.gvPad); });
+)JS"
+    LR"JS(
+  // The console's keyboard sends every letter as a composition of its own. Slate message boxes (Discord) lose every
+  // second one, so there the box gets ordinary typed text instead: what the composition changed in the page is taken
+  // back and the finished text is typed in.
+  {
+    let ed = null, seen = null, range = null, changes = [];
+    const opts = { subtree: true, childList: true, characterData: true, characterDataOldValue: true };
+    const slate = e => e.target && e.target.closest ? e.target.closest("[data-slate-editor]") : null;
+    const undo = list => {
+      for (const m of list.reverse()) {
+        if (m.type === "characterData") { m.target.data = m.oldValue; continue; }
+        for (const n of m.addedNodes) if (n.parentNode === m.target) m.target.removeChild(n);
+        const next = m.nextSibling && m.nextSibling.parentNode === m.target ? m.nextSibling : null;
+        for (const n of m.removedNodes) m.target.insertBefore(n, next);
+      }
+    };
+    // as a real keyboard does it: the box is asked first, and what it leaves to the browser the browser types
+    const put = (box, text) => {
+      const sel = getSelection();
+      if (!text && sel.isCollapsed) return;
+      const ask = new InputEvent("beforeinput", { inputType: text ? "insertText" : "deleteContentBackward",
+                                                  data: text || null, bubbles: true, cancelable: true, composed: true });
+      try {
+        const r = new StaticRange(sel.getRangeAt(0));
+        Object.defineProperty(ask, "getTargetRanges", { value: () => [r] });
+      } catch (x) { }
+      if (box.dispatchEvent(ask)) document.execCommand(text ? "insertText" : "delete", false, text || null);
+    };
+    // and some letters come as a key press only, their text never arrives: those are typed from the key
+    // (Shift comes as a press of its own just before, and the key after it does not show it)
+    let due = null, timer = 0, shiftAt = -1;
+    const plain = "1234567890-=[]\\;',./`", shifted = '!@#$%^&*()_+{}|:"<>?~';
+    const upper = k => { const i = plain.indexOf(k); return i < 0 ? k.toUpperCase() : shifted[i]; };
+    const settle = type => {
+      clearTimeout(timer);
+      const d = due;
+      due = null;
+      if (type && d && d.box.isConnected && d.box.contains(document.activeElement)) put(d.box, d.key);
+    };
+    window.addEventListener("keydown", e => {
+      settle(true);
+      if (e.key === "Shift") { shiftAt = performance.now(); return; }
+      const shift = shiftAt >= 0 && performance.now() - shiftAt < 150;
+      shiftAt = -1;
+      const box = slate(e);
+      if (!box || !e.isTrusted || e.key.length !== 1 || e.ctrlKey || e.altKey || e.metaKey) return;
+      due = { box, key: shift ? upper(e.key) : e.key };
+      timer = setTimeout(() => settle(true), 80);
+    }, true);
+    window.addEventListener("compositionstart", e => {
+      settle(false);
+      if (!(ed = slate(e))) return;
+      e.stopImmediatePropagation();
+      range = null;
+      changes = [];
+      if (seen) seen.disconnect();
+      seen = new MutationObserver(l => { changes.push(...l); });
+      seen.observe(ed, opts);
+    }, true);
+    window.addEventListener("compositionupdate", e => { if (ed) e.stopImmediatePropagation(); }, true);
+    for (const n of ["beforeinput", "input"]) window.addEventListener(n, e => {
+      if (e.isTrusted) settle(false);
+      if (!ed || !e.isTrusted) return;
+      if (n === "beforeinput" && !range) range = e.getTargetRanges()[0] || null;
+      e.stopImmediatePropagation();
+    }, true);
+    window.addEventListener("compositionend", e => {
+      if (!ed) return;   // (the browser marks this one as not trusted)
+      e.stopImmediatePropagation();
+      const box = ed, at = range;
+      const from = at && [at.startContainer, at.startOffset, at.endContainer, at.endOffset];
+      undo(changes.concat(seen.takeRecords()));
+      seen.disconnect();
+      ed = seen = range = null;
+      changes = [];
+      try { if (from) getSelection().setBaseAndExtent(...from); } catch (x) { }
+      put(box, e.data);
+    }, true);
+  }
   if (!isTop || !host) return;
   window.addEventListener("error", e => host.postMessage("error: " + e.message));
   window.addEventListener("unhandledrejection", e => host.postMessage("rejected: " + e.reason));
@@ -397,9 +479,6 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             CoreWebView2EnvironmentOptions opts;
             // web games start their sound without a click (the controller never counts as one for some pages)
             std::wstring args = L"--autoplay-policy=no-user-gesture-required";
-            // 12-26: Discord asks for some 300 files at once, and the console's browser then drops most of them (white
-            // page: 7 of 7 starts on a Series S). A few at a time, and none in one burst from the disk cache, all arrive.
-            if (SiteOf(m_url) == L"discord.com") args += L" --disable-http2 --disable-quic --disk-cache-size=1";
             if (TestFlag("softgpu")) args += L" --disable-gpu";
             // browser tests: LocalState\web_args.txt = more browser options (no file = normal)
             if (FILE* f = _wfopen((std::wstring(ApplicationData::Current().LocalFolder().Path()) + L"\\web_args.txt").c_str(), L"rb")) {
@@ -543,6 +622,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                     });
                 m_web.CallDevToolsProtocolMethodAsync(L"Network.enable", L"{}");
             }
+            if (!TestFlag("noqueue")) StartQueue();
             Log(L"opening " + m_url);
             m_web.Navigate(m_url);
         } catch (hresult_error const& e) {
@@ -644,6 +724,81 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             m_recovered = true;
             m_web.Navigate(std::wstring(m_web.Source()));
         }
+    }
+
+    // 12-26: Discord asks for hundreds of files at once. Each one waiting for the page holds memory the console has
+    // little of, and the browser then drops them by the hundred (net::ERR_INSUFFICIENT_RESOURCES / ERR_ABORTED): a
+    // white page or missing pictures. Its files wait here and go out a few at a time, the next when one is done.
+    struct Out { std::wstring id; ULONGLONG at; };
+    std::vector<Out> m_out;
+    std::deque<std::pair<std::wstring, std::wstring>> m_wait;   // the paused request, its network id
+    size_t m_waitMost = 0, m_sent = 0, m_late = 0;
+    static constexpr size_t kAtOnce = 24;
+
+    static std::wstring JsonText(const std::wstring& j, const wchar_t* name)
+    {
+        std::wstring k = std::wstring(L"\"") + name + L"\":\"";
+        size_t p = j.find(k);
+        if (p == std::wstring::npos) return L"";
+        p += k.size();
+        size_t e = j.find(L'"', p);
+        return e == std::wstring::npos ? L"" : j.substr(p, e - p);
+    }
+
+    void StartQueue()
+    {
+        const auto done = [this](auto&&, CoreWebView2DevToolsProtocolEventReceivedEventArgs const& a) {
+            std::wstring id = JsonText(std::wstring(a.ParameterObjectAsJson()), L"requestId");
+            for (size_t i = 0; i < m_out.size(); i++)
+                if (m_out[i].id == id) {
+                    m_out.erase(m_out.begin() + i);
+                    break;
+                }
+            SendWaiting();
+        };
+        m_web.GetDevToolsProtocolEventReceiver(L"Network.loadingFinished").DevToolsProtocolEventReceived(done);
+        m_web.GetDevToolsProtocolEventReceiver(L"Network.loadingFailed").DevToolsProtocolEventReceived(done);
+        m_web.GetDevToolsProtocolEventReceiver(L"Fetch.requestPaused").DevToolsProtocolEventReceived(
+            [this](auto&&, CoreWebView2DevToolsProtocolEventReceivedEventArgs const& a) {
+                std::wstring j(a.ParameterObjectAsJson());
+                m_wait.emplace_back(JsonText(j, L"requestId"), JsonText(j, L"networkId"));
+                m_waitMost = (std::max)(m_waitMost, m_wait.size());
+                SendWaiting();
+            });
+        m_web.CallDevToolsProtocolMethodAsync(L"Network.enable", L"{}");
+        m_web.CallDevToolsProtocolMethodAsync(L"Fetch.enable",
+            L"{\"patterns\":[{\"urlPattern\":\"https://discord.com/assets/*\"},{\"urlPattern\":\"https://cdn.discordapp.com/*\"}]}");
+    }
+
+    void SendWaiting()
+    {
+        ULONGLONG now = GetTickCount64();
+        while (!m_wait.empty() && m_out.size() < kAtOnce) {
+            auto [id, net] = m_wait.front();
+            m_wait.pop_front();
+            if (!net.empty()) m_out.push_back({ net, now });
+            m_sent++;
+            try {
+                m_web.CallDevToolsProtocolMethodAsync(L"Fetch.continueRequest", L"{\"requestId\":\"" + id + L"\"}");
+            } catch (...) {
+            }
+        }
+        if (m_wait.empty() && m_waitMost > kAtOnce) {
+            Log(L"files in line: " + std::to_wstring(m_waitMost) + L" at most, " + std::to_wstring(m_sent) + L" sent, " +
+                std::to_wstring(m_late) + L" given up on");
+            m_waitMost = 0;
+        }
+    }
+
+    // a file that never says it is done gives its place away after 8 s
+    void QueueCheck()
+    {
+        if (m_out.empty()) return;
+        ULONGLONG now = GetTickCount64();
+        size_t had = m_out.size();
+        m_out.erase(std::remove_if(m_out.begin(), m_out.end(), [&](const Out& o) { return now - o.at > 8000; }), m_out.end());
+        m_late += had - m_out.size();
+        if (had != m_out.size()) SendWaiting();
     }
 
     // Every 10 s the page says it is alive. Silent for 35 s while on screen (and the browser has not said so itself):
@@ -953,6 +1108,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             Pad();
             PressHook();
             SilentCheck();
+            QueueCheck();
             Sleep(16);
         }
     }
