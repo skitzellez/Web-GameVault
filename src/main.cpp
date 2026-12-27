@@ -396,10 +396,22 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         try {
             CoreWebView2EnvironmentOptions opts;
             // web games start their sound without a click (the controller never counts as one for some pages)
-            opts.AdditionalBrowserArguments(TestFlag("softgpu") ? L"--autoplay-policy=no-user-gesture-required --disable-gpu"
-                                                                : L"--autoplay-policy=no-user-gesture-required");
+            std::wstring args = L"--autoplay-policy=no-user-gesture-required";
+            // 12-26: Discord asks for some 300 files at once, and the console's browser then drops most of them (white
+            // page: 7 of 7 starts on a Series S). A few at a time, and none in one burst from the disk cache, all arrive.
+            if (SiteOf(m_url) == L"discord.com") args += L" --disable-http2 --disable-quic --disk-cache-size=1";
+            if (TestFlag("softgpu")) args += L" --disable-gpu";
+            // browser tests: LocalState\web_args.txt = more browser options (no file = normal)
+            if (FILE* f = _wfopen((std::wstring(ApplicationData::Current().LocalFolder().Path()) + L"\\web_args.txt").c_str(), L"rb")) {
+                char b[512];
+                size_t n = fread(b, 1, sizeof(b), f);
+                fclose(f);
+                args += L" " + std::wstring(winrt::to_hstring(std::string_view(b, n)));
+            }
+            opts.AdditionalBrowserArguments(args);
+            Log(L"browser options: " + args);
             Log(std::wstring(L"test flags: ") + (TestFlag("noinject") ? L"noinject " : L"") + (TestFlag("nocdp") ? L"nocdp " : L"") +
-                (TestFlag("softgpu") ? L"softgpu" : L""));
+                (TestFlag("softgpu") ? L"softgpu " : L"") + (TestFlag("netlog") ? L"netlog" : L""));
             m_env = co_await CoreWebView2Environment::CreateWithOptionsAsync(L"", L"", opts);
             Log(L"WebView2 " + std::wstring(m_env.BrowserVersionString()));
             auto ref = CoreWebView2ControllerWindowReference::CreateFromCoreWindow(m_window);
@@ -446,8 +458,13 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             m_web.NavigationStarting([this](auto&&, CoreWebView2NavigationStartingEventArgs const& a) { OnNavigate(a); });
             m_web.FrameNavigationStarting([](auto&&, CoreWebView2NavigationStartingEventArgs const& a) {
                 if (!IsWeb(std::wstring(a.Uri())) && _wcsnicmp(a.Uri().c_str(), L"blob:", 5) != 0 &&
-                    _wcsnicmp(a.Uri().c_str(), L"data:", 5) != 0)
+                    _wcsnicmp(a.Uri().c_str(), L"data:", 5) != 0 &&
+                    // 12-26: blank frames must pass: refusing one stops every file the page is still loading
+                    // (Discord makes one while it loads, and stayed white)
+                    (_wcsnicmp(a.Uri().c_str(), L"about:", 6) != 0 || TestFlag("noblank"))) {
+                    Log(L"frame refused: " + std::wstring(a.Uri()).substr(0, 200));
                     a.Cancel(true);
+                }
             });
             m_web.NavigationCompleted([this](auto&&, CoreWebView2NavigationCompletedEventArgs const& a) {
                 Log(std::wstring(L"page loaded: ") + (a.IsSuccess() ? L"ok " : L"failed ") +
@@ -487,6 +504,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 }
             });
             // ad networks and the ad files of game sites never load: they replace the game with their own pages
+            if (!TestFlag("nofilter"))
             for (const wchar_t* pattern : { L"*://*.czernik.org/*", L"*://czernik.org/*", L"*://*.disticabing.co.in/*",
                                             L"*://disticabing.co.in/*", L"*://*.navallostiolly.co.in/*", L"*://*.nn125.com/*",
                                             L"*://nn125.com/*", L"*://*.cexisaje.org/*", L"*://cexisaje.org/*",
@@ -499,6 +517,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 a.Response(m_env.CreateWebResourceResponse(nullptr, 403, L"Blocked", L""));
             });
             // what the verification service answers goes to the log
+            if (!TestFlag("noreply"))
             m_web.WebResourceResponseReceived([](auto&&, CoreWebView2WebResourceResponseReceivedEventArgs const& a) {
                 std::wstring u(a.Request().Uri());
                 if (u.find(L"cloudflare") != std::wstring::npos || u.find(L"cdn-cgi") != std::wstring::npos ||
@@ -515,6 +534,14 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 while ((n = fread(b, 1, sizeof(b), f)) > 0) js.append(b, n);
                 fclose(f);
                 co_await m_web.AddScriptToExecuteOnDocumentCreatedAsync(winrt::to_hstring(js));
+            }
+            if (TestFlag("netlog")) {   // browser tests: why files of a page did not load
+                m_web.GetDevToolsProtocolEventReceiver(L"Network.loadingFailed").DevToolsProtocolEventReceived(
+                    [](auto&&, CoreWebView2DevToolsProtocolEventReceivedEventArgs const& a) {
+                        static int said = 0;
+                        if (said++ < 400) Log(L"lost: " + std::wstring(a.ParameterObjectAsJson()).substr(0, 260));
+                    });
+                m_web.CallDevToolsProtocolMethodAsync(L"Network.enable", L"{}");
             }
             Log(L"opening " + m_url);
             m_web.Navigate(m_url);
